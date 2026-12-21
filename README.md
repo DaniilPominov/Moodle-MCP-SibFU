@@ -1,323 +1,133 @@
-<div align="center">
+# Moodle-MCP-SibFU
 
-<img src="docs/banner.svg" alt="Moodle-Mcp" width="100%">
+MCP-сервер для работы с сайтом **еКурсы СФУ** (https://e.sfu-kras.ru, Moodle 5.x) через Moodle Web Service API. Позволяет ИИ-агенту искать курсы и элементы, читать страницы, задания, отзывы, комментарии, форумы, оценки, тесты, дедлайны и скачивать файлы без браузерного расширения и без разбора HTML-страниц.
 
-# Moodle-Mcp
+Форк проекта [Faixiang/Moodle-MCP](https://github.com/Faixiang/Moodle-MCP) (MIT), переписанный и расширенный под особенности еКурсов СФУ.
 
-### Your Moodle, as tools an AI agent can actually use
+## Возможности
 
-Read assignments, deadlines and course files straight out of the Moodle Web Service API — no browser, no scraping, no clicking.
+- Автоматическая авторизация по логину и паролю из переменных окружения: сервер сам получает веб-сервис-токен через `login/token.php` (служба `moodle_mobile_app`), хранит его только в памяти и перелогинивается при истечении. Токен и пароль не попадают в вывод инструментов.
+- Локальный индекс структуры курсов: курсы, разделы, элементы с `cmid`, типами и прямыми ссылками. Быстрый поиск по сайту и обновление кеша.
+- Чтение содержимого элементов: страницы, метки, URL, ресурсы, папки, задания, тесты, форумы, книги.
+- Задания: описание, вложения, дедлайны, статус сдачи, файлы ответа, оценка, отзыв преподавателя, комментарии к ответу (переписка через `core_comment_get_comments`).
+- Форумы: список тем, поиск по темам и сообщениям, полный текст обсуждения с ответами и вложениями.
+- Долги и дедлайны: просроченные, скоро дедлайн, позже, без срока.
+- Тесты: статус прохождения, лучшая оценка, сроки, лимит времени.
+- Недавние изменения по курсам и общая сводка по учёбе одним вызовом.
+- Безопасное скачивание файлов: токен подставляется внутри сервера и не выводится в результатах; поддерживается скачивание файлов раздела/курса с проверкой размеров.
+- Все операции над Moodle только на чтение; скачивание файлов пишет только на локальный диск.
 
-<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow.svg" alt="MIT License"></a>
-<img src="https://img.shields.io/badge/python-3.8%2B-3772FF?logo=python&logoColor=white" alt="Python 3.8+">
-<img src="https://img.shields.io/badge/MCP-2024--11--05-8A2BE2" alt="MCP 2024-11-05">
-<img src="https://img.shields.io/badge/Moodle-3.x%20%7C%204.x-F98012?logo=moodle&logoColor=white" alt="Moodle 3.x / 4.x">
-<img src="https://img.shields.io/badge/dependencies-stdlib%20%2B%20optional-success" alt="No required dependencies">
-<a href="https://github.com/Faixiang/moodle-mcp/stargazers"><img src="https://img.shields.io/github/stars/Faixiang/moodle-mcp?style=social" alt="GitHub stars"></a>
-<img src="https://img.shields.io/badge/version-1.5.0-1f6feb" alt="Version 1.5.0">
-<img src="https://img.shields.io/badge/status-actively%20maintained-brightgreen" alt="Actively maintained">
+## Требования
 
-<p>
-<b>English</b> ·
-<a href="README.zh-CN.md">简体中文</a> ·
-<a href="README.zh-TW.md">繁體中文</a> ·
-<a href="README.ja.md">日本語</a> ·
-<a href="README.ko.md">한국어</a> ·
-<a href="README.es.md">Español</a> ·
-<a href="README.fr.md">Français</a> ·
-<a href="README.de.md">Deutsch</a> ·
-<a href="README.pt-BR.md">Português</a> ·
-<a href="README.ru.md">Русский</a>
-</p>
+- Python 3.10+
+- Зависимости из `requirements.txt` (`mcp`, `httpx`)
 
-</div>
+## Установка
 
-> **Companion skill — [moodle-course-watch](https://github.com/Faixiang/moodle-course-watch)**
-> This server is the plumbing; the skill is the workflow on top of it. It diffs new coursework, mirrors missing week
-> folders, lists what is still unsubmitted, and walks through the downloaded files with graded key points. It is
-> mounted as a git submodule in this repository at [`skill/moodle-course-watch/`](skill/moodle-course-watch/)
-> (clone with `--recurse-submodules`), and is also a standalone repo for anyone who wants only the skill.
-
----
-
-> **Actively maintained.** Latest release **v1.5.0** (2026-12-07): the request layer now survives Cloudflare —
-> optional `curl_cffi` browser TLS impersonation over one reused session, with a single transparent rebuild and
-> retry on `403`/`429`, and a `urllib` fallback when it is not installed. No new hard dependency, no change to
-> any tool's logic or output. Full [changelog](CHANGELOG.md) covers every release with its rationale and the agent-side usage notes.
-
-## Preview 🖥️
-
-<img src="docs/preview.svg" alt="Example MCP session" width="100%">
-
----
-
-## Why this exists 🎯
-
-Moodle powers a large share of universities and colleges worldwide, yet it had no general-purpose MCP server. Scraping it with a headless browser is slow, brittle and tends to trip WAFs — while Moodle itself already ships a stable, documented REST API.
-
-This project is the missing wrapper: **one single-file Python server, six read-only tools**, working against any Moodle 3.x/4.x site with Web Services enabled.
-
-```text
-No node. No browser. No build step. Just python server.py.
+```powershell
+git clone https://github.com/DaniilPominov/Moodle-MCP-SibFU.git
+cd Moodle-MCP-SibFU
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -r requirements.txt
 ```
 
-Optional: `pip install curl_cffi` when the site sits behind Cloudflare or another TLS-fingerprinting WAF (see *Requirements*). Without it the server still runs, on the standard library alone.
+## Переменные окружения (Windows)
 
-## Features ✨
+В PowerShell:
 
-### Data retrieval
-- **Deadline-aware** — assignments split into *due soon*, *overdue* and *no pressure*, with days remaining computed for you
-- **Weekly digest** — recent additions + deadlines + overdue in a single call, formatted for direct reading
-- **Course files** — section structure and file lists with direct download URLs and modified times, metadata only, nothing downloaded
-- **Diagnostics built in** — `moodle_site_info` reports site version, account identity and which functions your token may actually call
+```powershell
+setx SFU_USERNAME 'ваш_логин'
+setx SFU_PASSWORD 'ваш_пароль'
+```
 
-### Engineering
-- **No required dependencies** — runs on the Python standard library (`urllib`, `json`, `ssl`); `curl_cffi` is picked up automatically if present and used for browser-grade TLS fingerprinting
-- **WAF-tolerant** — browser TLS impersonation through a reused session, so `cf_clearance` survives consecutive calls; a `403`/`429` transparently rebuilds the session and retries once
-- **Single file** — copy `server.py` anywhere; no package layout, no build step
-- **stdio JSON-RPC 2.0** — drops into Claude Desktop, Cursor, Marvis or any MCP-compatible client
-- **WAF-friendly** — serialised calls with a 150 ms gap, because hammering Moodle gets you `502`
-- **Read-only by design** — no submit, enrol, edit or delete endpoint exists in the code
+Если в пароле есть одинарная кавычка, удвойте её внутри строки: `'пар''оль'`. Альтернатива:
 
-## Tools 🧰
+```powershell
+[Environment]::SetEnvironmentVariable('SFU_USERNAME', 'ваш_логин', 'User')
+[Environment]::SetEnvironmentVariable('SFU_PASSWORD', 'ваш_пароль', 'User')
+```
 
-| Tool | What it does | Arguments |
+После этого полностью перезапустите OpenCode (или перезапустите сервис OpenCode), чтобы процесс получил новые переменные окружения.
+
+Дополнительные переменные:
+
+| Переменная | По умолчанию | Назначение |
 |---|---|---|
-| `moodle_site_info` | Validate the token, return site name, Moodle version, current user and the list of web-service functions the account may call (diagnostics). | — |
-| `moodle_list_courses` | List every enrolled course with id, shortname and fullname. | — |
-| `moodle_recent_updates` | Content added or updated in the last N days (assignments, files, announcements), newest first. | `days` (default 7), `course_ids` |
-| `moodle_pending_assignments` | Unsubmitted assignments, split into **due soon** / **overdue** / **no pressure**, with deadline and days remaining. | `ahead_days` (default 14), `course_ids` |
-| `moodle_quiz_status` | Per-quiz attempt state straight from `mod_quiz_get_user_attempts`: **submitted** / **in progress** / **never started**, with best score, open–close window, time limit and a *window closed* flag. | `course_ids`, `only_pending` |
-| `moodle_course_files` | Section structure and file list for one course, including direct download URLs and modified times. **Metadata only — nothing is downloaded.** | `course_id` |
-| `moodle_download_week` | Download one week's files (slides + assignment attachments) into a local folder named after the section — `Week N` when the section title carries a week number, otherwise the section's own title (`Online Judge Questions`, `Project Submission`). Creates folders, verifies sizes, skips files already present. Omit `dest_root` to get the list only. | `course_id`, `week` (e.g. `6` or `"Week 6"`, or `all`), `dest_root` |
-| `moodle_weekly_digest` | The one-shot summary: recent additions + due-soon + overdue + counts. Best starting point. | `days` (default 7), `ahead_days` (default 14) |
+| `MOODLE_URL` | `https://e.sfu-kras.ru` | адрес Moodle |
+| `MOODLE_SERVICE` | `moodle_mobile_app` | короткое имя веб-службы |
+| `SFU_MOODLE_CACHE_DIR` | `%LOCALAPPDATA%\sfu-moodle-mcp` | папка кеша индекса |
+| `SFU_MOODLE_DOWNLOAD_DIR` | `%USERPROFILE%\Downloads\sfu-moodle` | папка загрузок по умолчанию |
 
-> `moodle_download_week` only writes to your local disk — it never submits anything to Moodle. File URLs returned by the read tools already carry your token, so they download as-is: treat them as secrets and keep them out of logs, screenshots and public repos.
+## Подключение в OpenCode
 
-## Requirements 📦
+Глобальный конфиг `~/.config/opencode/opencode.json` (Windows: `C:\Users\<user>\.config\opencode\opencode.json`):
 
-| Component | Notes |
-|---|---|
-| Python | 3.8+ (standard library only) |
-| `curl_cffi` *(optional)* | `pip install curl_cffi` — required only if the site sits behind Cloudflare or a similar TLS-fingerprinting WAF. The server auto-detects it; without it, requests fall back to `urllib`. |
-| MCP protocol | `2024-11-05` |
-| Moodle | 3.x / 4.x with Web Services + REST protocol enabled |
-| Account | Holds the `webservice/rest:use` capability |
-| Verified against | Moodle 4.3.6, full 435-function grant |
-
-## Quick start 🚀
-
-### ① Get a token
-
-Moodle needs a personal access token. Pick whichever works for your site:
-
-**A. Web UI (recommended, works with SSO accounts)**
-
-1. Log in to your Moodle site
-2. Avatar → *Preferences* → *Account* → *Security* → *Manage access keys*
-3. *Create*, name it `moodle-mcp`, service = *Moodle mobile web service*
-4. Copy the token
-
-**B. Mobile-app service via script (only if your site has local passwords)**
-
-```bash
-python get_token.py
-```
-
-Walks through `/login/token.php` with the `moodle_mobile_app` service and validates the result. Password input is hidden and never logged. If your account is SSO-only this returns `invalidlogin` — use method A instead.
-
-**C. Environment variables**
-
-```bash
-MOODLE_URL=https://moodle.your-school.edu
-MOODLE_TOKEN=your_token_here
-```
-
-### ② Configure
-
-Create `config.json` next to `server.py` (or copy `config.example.json`):
-
-```json
+```jsonc
 {
-  "url": "https://moodle.your-school.edu",
-  "token": "your_token_here"
-}
-```
-
-Environment variables take precedence over the file.
-
-### ③ Register the server
-
-Claude Desktop / Cursor (`mcp.json`):
-
-```json
-{
-  "mcpServers": {
-    "moodle": {
-      "command": "python",
-      "args": ["/absolute/path/to/moodle-mcp/server.py"]
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "sfu-moodle": {
+        "type": "local",
+        "command": [
+          "C:\\path\\to\\Moodle-MCP-SibFU\\.venv\\Scripts\\python.exe",
+          "C:\\path\\to\\Moodle-MCP-SibFU\\server.py"
+        ],
+        "environment": {
+          "MOODLE_URL": "https://e.sfu-kras.ru",
+          "SFU_USERNAME": "{env:SFU_USERNAME}",
+          "SFU_PASSWORD": "{env:SFU_PASSWORD}"
+        },
+        "timeout": 600000
+      }
     }
   }
 }
 ```
 
-Use an absolute path to `server.py`. If you have several Python installs, point `command` at the full interpreter path.
+Скилл для агента лежит в `skill/sfu-moodle/SKILL.md`. Скопируйте его в глобальные скиллы OpenCode (`~/.config/opencode/skills/sfu-moodle/SKILL.md`) или в проект (`.opencode/skills/sfu-moodle/SKILL.md`).
 
-### ④ Verify
+## Проверка из командной строки
 
-Ask your client to call `moodle_site_info`. A working setup returns the site name, Moodle version and your user record. If it fails, jump to [Troubleshooting](#troubleshooting-).
-
-## Configuration reference ⚙️
-
-| Key | Type | Required | Description |
-|---|---|---|---|
-| `url` / `MOODLE_URL` | string | yes | Base URL of your Moodle site, no trailing path |
-| `token` / `MOODLE_TOKEN` | string | yes | Personal access token from *Manage access keys* |
-| `config.json` | file | optional | Read from the directory containing `server.py` |
-
-Precedence: environment variables → `config.json` → error.
-
-## Usage examples 💬
-
-> "What do I still owe this week?"
-
-The agent calls `moodle_weekly_digest` and gets back a ready-to-read brief:
-
-```text
-## Due in the next 7 days, not submitted
-| CIS225 Data Structures | A10021 Crosswords  | 2026-10-29 23:59 | 3 days |
-| CIS225 Data Structures | A10022 Cow Jogging | 2026-10-29 23:59 | 3 days |
-
-## Overdue
-| CIS225 Data Structures | A10009 Dancing | 2026-10-11 23:59 | 15 days late |
-
-## Totals
-Submitted/graded: 51 | Outstanding: 25 (due soon 4, overdue 14, other 7)
+```powershell
+.\.venv\Scripts\python.exe server.py --check
+.\.venv\Scripts\python.exe server.py --build-index
 ```
 
-Other prompts that work well:
+`--check` проверяет вход и выводит пользователя и число доступных функций. `--build-index` собирает локальный индекс курсов.
 
-| Prompt | Tool it lands on |
+## Инструменты MCP
+
+| Инструмент | Назначение |
 |---|---|
-| "What new material appeared in CIS225 this week?" | `moodle_recent_updates` |
-| "List the files in GER405, don't download anything" | `moodle_course_files` |
-| "Which of my courses have nothing overdue?" | `moodle_pending_assignments` |
-| "Is my token still valid?" | `moodle_site_info` |
+| `whoami` | проверить вход и состояние индекса |
+| `list_courses` | список курсов пользователя (с фильтром) |
+| `build_index` | собрать или обновить индекс курсов, разделов и элементов |
+| `search_index` | быстрый поиск элемента по индексу, можно ограничить курсом |
+| `get_course` | структура курса: разделы и элементы |
+| `get_item` | открыть элемент: содержимое, файлы, дедлайны, отзыв, комментарии к ответу, попытки теста; для форума последние темы |
+| `get_forum_discussions` | список тем форума и поиск по темам и сообщениям |
+| `get_forum_discussion` | полный текст обсуждения со всеми сообщениями и вложениями |
+| `download_file` | скачать файл Moodle по `url` без вывода токена |
+| `get_pending_assignments` | незавершённые задания: просроченные, скоро дедлайн, позже, без срока |
+| `get_quiz_status` | статус тестов, лучшая оценка, сроки |
+| `get_recent_updates` | изменения в курсах за последние N дней |
+| `get_study_digest` | сводка: долги, незавершённые тесты, недавние изменения |
+| `download_course_files` | манифест и скачивание файлов раздела или курса |
+| `get_grades` | обзор оценок по всем курсам или детализация по курсу |
 
-## Troubleshooting 🤔
+## Безопасность
 
-<details>
-<summary><b><code>invalidlogin</code> when running get_token.py</b></summary>
+- Пароль используется только для `POST /login/token.php` и нигде не логируется и не возвращается.
+- Токен хранится только в памяти процесса MCP и не выводится в результатах инструментов.
+- Кеш индекса содержит только структуру курсов и ссылки, без паролей, токенов и оценок.
+- Сервер не изменяет данные в Moodle: не отправляет ответы, не пишет в форумы, не меняет оценки.
+- Храните `SFU_PASSWORD` только в переменной окружения пользователя или менеджере секретов; не добавляйте его в репозиторий и не присылайте в чат.
 
-Your account authenticates through SSO/OIDC only, so `/login/token.php` has no local password to check. Use method A — create the token in *Manage access keys* instead.
-</details>
+## Благодарности
 
-<details>
-<summary><b><code>502</code> or connection reset during a call</b></summary>
+Идеи инструментов дедлайнов, статуса тестов, сводки и скачивания материалов по разделам адаптированы под e.sfu-kras.ru по мотивам проекта [Faixiang/Moodle-MCP](https://github.com/Faixiang/Moodle-MCP) (MIT).
 
-The site's WAF is rate-limiting you. This server already serialises calls and pauses 150 ms between them; if you still hit it, wait a few minutes and retry, and avoid firing several tools in parallel.
-</details>
+## Лицензия
 
-<details>
-<summary><b><code>403 Forbidden</code> with <code>Just a moment...</code> or <code>challenges.cloudflare.com</code></b></summary>
-
-The site is behind Cloudflare, and it is rejecting the request at the TLS-fingerprint level — not the token. A valid token, or a spoofed `User-Agent`, will not get past it.
-
-```bash
-pip install curl_cffi   # into the same interpreter that runs server.py
-```
-
-The server detects `curl_cffi` at import and switches to browser-impersonated requests, reusing one session so the `cf_clearance` cookie survives across calls. Restart the MCP client afterwards. Without `curl_cffi` the server still starts, but every call to a Cloudflare-protected site will fail with `403`.
-</details>
-
-<details>
-<summary><b><code>webservice_access_exception</code> in the response body</b></summary>
-
-The token is valid, but the *service* it points at is not authorised for the function you called. In *Manage access keys* confirm the key is bound to a service that includes the needed function; alternatively ask the admin to add it to the service's function list. A fresh token alone will not fix this.
-</details>
-
-<details>
-<summary><b>Tools return empty lists</b></summary>
-
-Check three things: Web Services and the REST protocol are enabled site-wide; the account has `webservice/rest:use`; and any `course_ids` filter you passed is correct. Run `moodle_site_info` first — if the function list is short, the admin restricted your grant to the mobile subset.
-</details>
-
-<details>
-<summary><b>Turnitin deadlines are missing</b></summary>
-
-Expected. `turnitintooltwo` is its own module without `mod_assign` semantics and exposes no usable deadline field, so it is the one remaining blind spot. Check those in the web UI.
-</details>
-
-<details>
-<summary><b>Quiz deadlines are missing from <code>moodle_weekly_digest</code></b></summary>
-
-By design. Quizzes live in `mod_quiz`, not `mod_assign`, so they have their own tool: `moodle_quiz_status` returns attempt state, best score and the open–close window for every quiz.
-</details>
-
-<details>
-<summary><b>A deadline shows as "not set"</b></summary>
-
-The teacher never configured a due date for that assignment. There is nothing to compute; the item still appears so you don't forget it exists.
-</details>
-
-<details>
-<summary><b>Garbled characters in Windows terminals</b></summary>
-
-Output is UTF-8. In legacy consoles run `chcp 65001` first, or use Windows Terminal.
-</details>
-
-## Security notes 🔒
-
-- The token is a **credential**. Store it in `config.json` or an environment variable, never in a repo. `.gitignore` already excludes `config.json` and `get_token.log`.
-- `get_token.py` never logs the password — only its length — and reads it with `getpass`.
-- Every tool is read-only by design, so a leaked token cannot modify or delete coursework through this server. Revoke it from *Manage access keys* if it leaks.
-- Do not publish captured HTTP traffic: `wstoken` appears in the request body.
-
-## Compatibility ✅
-
-| Client / Platform | Status |
-|---|---|
-| Claude Desktop | Works (stdio server entry) |
-| Cursor | Works (`mcp.json`) |
-| Marvis | Works (MCP registry) |
-| Any MCP client | Works — plain JSON-RPC 2.0 over stdio |
-| Windows / macOS / Linux | Works — no platform-specific code |
-
-## Changelog 📌
-
-| Version | Date | Highlights |
-|---|---|---|
-| **1.5.0** | 2026-12-07 | Request layer rebuilt for Cloudflare-protected sites: optional `curl_cffi` with browser TLS impersonation, one reused session so `cf_clearance` persists, and a single transparent session rebuild + retry on `403`/`429`. Falls back to `urllib` when `curl_cffi` is absent, so no new hard dependency and no change to any tool's logic or output. Documented `403 Just a moment...` and `webservice_access_exception` in Troubleshooting. |
-| **1.4.0** | 2026-11-01 | New `moodle_config_status` (token-free self-check: config path, parse result, env overrides, masked token) and `moodle_setup_guide` (token acquisition, SSO caveat). Repository renamed to `Moodle-MCP`. |
-| **1.3.0** | 2026-10-27 | New `moodle_quiz_status` — attempt state, best score and time windows read from `mod_quiz_get_user_attempts`. The quiz blind spot is closed; `moodle_weekly_digest` now points to it. |
-| **1.2.0** | 2026-10-27 | Week numbering is taken from section titles only. Blocks that carry no week number (`Online Judge Questions`, `Project Submission`) keep their own names instead of being silently renumbered. |
-| **1.1.0** | 2026-10-27 | New `moodle_download_week` — pulls a whole week's slides and assignment attachments, verifies size, and skips files that are already on disk. |
-| **1.0.0** | 2026-10-27 | First release: six read-only tools over the Moodle REST Web Service, stdlib only. |
-
-Each release also has a full entry — what it contains, **why** it was made, and **how an agent should drive that version** — in [CHANGELOG.md](CHANGELOG.md) ([繁體中文](CHANGELOG.zh-TW.md)).
-
-## Roadmap 🗺️
-
-- [x] Quiz deadlines and attempt status — shipped in 1.3.0 via `mod_quiz_get_user_attempts`
-- [ ] Turnitin support where the API allows
-- [ ] Optional local cache to cut repeated round-trips on large course lists
-- [ ] Pagination hints for accounts enrolled in very many courses
-- [ ] Submission *status* details (graded / feedback available) — still read-only
-- [ ] Non-Moodle LMS adapters sharing the same tool surface
-
-## Contributing 🤝
-
-Issues and pull requests are welcome. The whole server is one file — read `server.py` top to bottom in a few minutes.
-
-- Keep the zero-required-dependency rule: the server must keep working on the standard library alone, and treat anything extra (such as `curl_cffi`) as optional, auto-detected, and degradable.
-- Keep every tool read-only.
-- Never commit `config.json`, tokens or captured traffic.
-- If you add a tool, document it in the Tools table and in every language's README.
-
-## Feedback 📢
-
-Bugs and feature requests: [open an issue](https://github.com/Faixiang/moodle-mcp/issues).
-
-## License 📝
-
-MIT — see [LICENSE](LICENSE).
+MIT, см. [LICENSE](LICENSE).
