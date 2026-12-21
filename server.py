@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
 import re
 import sys
@@ -17,7 +18,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from mcp.server.mcpserver import MCPServer
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 SITE_URL = (os.environ.get("MOODLE_URL") or "https://e.sfu-kras.ru").rstrip("/")
 SERVICE = os.environ.get("MOODLE_SERVICE") or "moodle_mobile_app"
 USERNAME = (os.environ.get("SFU_USERNAME") or "").strip()
@@ -1043,6 +1044,164 @@ def _download_moodle_file(url: str) -> bytes:
             )
         return resp.content
     raise MoodleError("download_failed", "Не удалось скачать файл после повторной авторизации.")
+
+
+def _upload_draft_file(
+    token: str,
+    itemid: int,
+    filename: str,
+    content: bytes,
+    mimetype: str = "application/octet-stream",
+) -> dict[str, Any]:
+    try:
+        resp = _client.post(
+            f"{SITE_URL}/webservice/upload.php",
+            data={"token": token, "itemid": str(itemid), "filepath": "/"},
+            files={"file_1": (filename, content, mimetype)},
+            timeout=120.0,
+        )
+    except httpx.HTTPError as exc:
+        raise MoodleError(
+            "network_error",
+            f"Ошибка загрузки файла в Moodle: {type(exc).__name__}",
+        ) from exc
+    if resp.status_code != 200:
+        raise MoodleError(
+            "upload_failed",
+            f"Не удалось загрузить {filename}: HTTP {resp.status_code}.",
+        )
+    try:
+        payload = resp.json()
+    except Exception as exc:
+        raise MoodleError(
+            "upload_failed",
+            f"upload.php вернул не JSON (HTTP {resp.status_code}).",
+        ) from exc
+    if not isinstance(payload, list) or not payload or not isinstance(payload[0], dict):
+        raise MoodleError("upload_failed", f"Неожиданный ответ upload.php для {filename}.")
+    record = payload[0]
+    if record.get("error"):
+        raise MoodleError("upload_failed", f"{filename}: {record.get('error')}")
+    if int(record.get("itemid") or 0) != int(itemid):
+        raise MoodleError("upload_failed", f"{filename}: Moodle вернул другой itemid черновика.")
+    return record
+
+
+def _delete_draft_files(draft_id: int, filenames: list[str]) -> None:
+    if not draft_id or not filenames:
+        return
+    try:
+        _call_api(
+            "core_files_delete_draft_files",
+            {
+                "draftitemid": draft_id,
+                "files": [{"filepath": "/", "filename": name} for name in filenames],
+            },
+        )
+    except MoodleError:
+        pass
+
+
+def _get_draft_itemid() -> int:
+    data = _call_api("core_files_get_unused_draft_itemid", {})
+    if not isinstance(data, dict) or not data.get("itemid"):
+        raise MoodleError("draft_error", "Не удалось получить черновик для загрузки файла.")
+    return int(data["itemid"])
+
+
+def _save_submission_files(assignment_id: int, files: list[dict[str, Any]]) -> list[Any]:
+    token = _get_token()
+    draft_id = _get_draft_itemid()
+    uploaded: list[str] = []
+    try:
+        for file_info in files:
+            filename = str(file_info["filename"])
+            mimetype = str(
+                file_info.get("mimetype")
+                or mimetypes.guess_type(filename)[0]
+                or "application/octet-stream"
+            )
+            record = _upload_draft_file(
+                token,
+                draft_id,
+                filename,
+                file_info["content"],
+                mimetype,
+            )
+            uploaded.append(str(record.get("filename") or filename))
+        result = _call_api(
+            "mod_assign_save_submission",
+            {
+                "assignmentid": assignment_id,
+                "plugindata": {"files_filemanager": draft_id},
+            },
+        )
+    except Exception:
+        _delete_draft_files(draft_id, uploaded)
+        raise
+    warnings: list[Any] = []
+    if isinstance(result, list):
+        warnings = result
+    elif isinstance(result, dict):
+        warnings = result.get("warnings") or []
+    if warnings:
+        _delete_draft_files(draft_id, uploaded)
+        messages: list[str] = []
+        for warning in warnings:
+            if isinstance(warning, dict):
+                messages.append(str(warning.get("message") or warning.get("warningcode") or warning))
+            else:
+                messages.append(str(warning))
+        raise MoodleError(
+            "save_failed",
+            "Moodle вернул предупреждения при сохранении ответа: " + "; ".join(messages),
+        )
+    return warnings
+
+
+def _get_assignment_submission_state(cmid: int) -> dict[str, Any]:
+    with _cache_lock:
+        cache = _ensure_cache()
+    course_obj, section, section_name, item = _locate_item(cache, _to_int(cmid), "", "")
+    if item.get("modname") != "assign":
+        raise MoodleError(
+            "not_an_assignment",
+            f"Элемент cmid={cmid} имеет тип '{item.get('modname')}', а не assign.",
+        )
+    assignment_id = _to_int(item.get("instance"))
+    if not assignment_id:
+        raise MoodleError("assignment_error", "Не удалось определить id задания.")
+    uid = _user_id()
+    status_data = _call_api(
+        "mod_assign_get_submission_status",
+        {"assignid": assignment_id, "userid": uid},
+    )
+    last = status_data.get("lastattempt") if isinstance(status_data, dict) else None
+    last = last if isinstance(last, dict) else {}
+    submission = last.get("submission") or last.get("teamsubmission") or {}
+    submission = submission if isinstance(submission, dict) else {}
+    files: list[dict[str, Any]] = []
+    for plugin in submission.get("plugins") or []:
+        if not isinstance(plugin, dict):
+            continue
+        for area in plugin.get("fileareas") or []:
+            if isinstance(area, dict):
+                for file_info in _parse_file_entries(area.get("files"), with_modified=True):
+                    if file_info.get("url"):
+                        files.append(file_info)
+    return {
+        "course": course_obj,
+        "section": {"number": section.get("section"), "name": section_name},
+        "item": item,
+        "assignment_id": assignment_id,
+        "userid": uid,
+        "submission_id": _to_int(submission.get("id")) or None,
+        "status": str(submission.get("status") or "new"),
+        "canedit": last.get("canedit"),
+        "locked": bool(last.get("locked")),
+        "graded": bool(last.get("graded")) if last.get("graded") is not None else False,
+        "files": files,
+    }
 
 
 def _find_record(data: Any, key: str, instance: int, cmid: int) -> dict[str, Any] | None:
@@ -2099,7 +2258,8 @@ mcp = MCPServer(
         "для тестов get_quiz_status, для изменений get_recent_updates. "
         "Чтобы найти и открыть курс/элемент: search_index -> get_course -> get_item. "
         "Не анализируй HTML-страницы сайта вручную и не проси у пользователя пароль или токен. "
-        "Инструменты не изменяют данные Moodle; скачивание файлов только сохраняет их на диск."
+        "Инструменты чтения и скачивания не изменяют данные Moodle; "
+        "add_submission_file и remove_submission_file изменяют файлы ответа на задание и вызываются только по явной просьбе пользователя."
     ),
     log_level="WARNING",
 )
@@ -2582,6 +2742,166 @@ def download_file(
                 "filename": dest.name,
                 "bytes": len(content),
                 "source_url": base_url,
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _error_json(exc)
+
+
+@mcp.tool()
+def add_submission_file(cmid: int, file_path: str) -> str:
+    """ДОБАВИТЬ файл к ответу на задание (осторожно: изменяет данные в Moodle!).
+
+    Вызывать только по явной просьбе пользователя. Инструмент сам скачивает текущие
+    файлы ответа из Moodle, кладёт их вместе с новым файлом в черновик и сохраняет
+    ответ, поэтому существующие файлы не теряются.
+    cmid - id элемента задания (из get_course/get_item).
+    file_path - абсолютный путь к локальному файлу для загрузки.
+    Если у задания включены черновики, ответ сохранится как черновик; иначе станет submitted.
+    """
+    try:
+        _require_env()
+        path = Path(file_path).expanduser()
+        if not path.is_absolute():
+            raise MoodleError("invalid_argument", "Укажите абсолютный путь к файлу.")
+        if not path.is_file():
+            raise MoodleError("file_not_found", f"Файл не найден: {path}")
+        content = path.read_bytes()
+        if len(content) > 100 * 1024 * 1024:
+            raise MoodleError("file_too_large", "Файл больше 100 МБ, загрузка отклонена.")
+        filename = _safe_filename(path.name)
+        state = _get_assignment_submission_state(cmid)
+        if state.get("locked"):
+            raise MoodleError("submission_locked", "Ответ заблокирован, изменение файлов невозможно.")
+        if state.get("canedit") is False:
+            raise MoodleError("cannot_edit", "Moodle не разрешает редактировать этот ответ.")
+        existing_names = {str(f.get("name") or "").lower() for f in state["files"]}
+        if filename.lower() in existing_names:
+            raise MoodleError(
+                "file_exists",
+                f"Файл '{filename}' уже есть в ответе. Удалите его или используйте файл с другим именем.",
+            )
+        specs: list[dict[str, Any]] = []
+        for file_info in state["files"]:
+            current_bytes = _download_moodle_file(str(file_info.get("url") or ""))
+            specs.append(
+                {
+                    "filename": str(file_info.get("name") or "file.bin"),
+                    "content": current_bytes,
+                    "mimetype": file_info.get("mimetype"),
+                }
+            )
+        specs.append({"filename": filename, "content": content})
+        warnings = _save_submission_files(state["assignment_id"], specs)
+        new_state = _get_assignment_submission_state(cmid)
+        if not any(str(f.get("name") or "") == filename for f in new_state["files"]):
+            raise MoodleError("save_failed", f"Файл '{filename}' не появился в ответе после сохранения.")
+        return _json_out(
+            {
+                "ok": True,
+                "action": "add_submission_file",
+                "course": _course_brief(state["course"]),
+                "item": {
+                    "cmid": state["item"].get("cmid"),
+                    "name": state["item"].get("name"),
+                    "url": state["item"].get("url"),
+                },
+                "added": {"filename": filename, "size": len(content)},
+                "warnings": warnings,
+                "submission": {
+                    "status": new_state.get("status"),
+                    "files": [
+                        {
+                            "name": f.get("name"),
+                            "size": f.get("size"),
+                            "modified_at": f.get("modified_at"),
+                            "url": f.get("url"),
+                        }
+                        for f in new_state.get("files") or []
+                    ],
+                },
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _error_json(exc)
+
+
+@mcp.tool()
+def remove_submission_file(cmid: int, filename: str) -> str:
+    """УДАЛИТЬ файл из ответа на задание (осторожно: изменяет данные в Moodle!).
+
+    Вызывать только по явной просьбе пользователя. Инструмент скачивает остальные
+    файлы ответа, загружает их в черновик без указанного файла и сохраняет ответ.
+    cmid - id элемента задания. filename - имя файла в ответе (как в get_item).
+    """
+    try:
+        _require_env()
+        state = _get_assignment_submission_state(cmid)
+        if state.get("locked"):
+            raise MoodleError("submission_locked", "Ответ заблокирован, изменение файлов невозможно.")
+        if state.get("canedit") is False:
+            raise MoodleError("cannot_edit", "Moodle не разрешает редактировать этот ответ.")
+        files = list(state.get("files") or [])
+        if not files:
+            raise MoodleError("no_files", "В ответе нет файлов.")
+        target = None
+        for file_info in files:
+            if str(file_info.get("name") or "") == filename:
+                target = file_info
+                break
+        if target is None:
+            for file_info in files:
+                if str(file_info.get("name") or "").lower() == filename.lower():
+                    target = file_info
+                    break
+        if target is None:
+            names = ", ".join(str(f.get("name")) for f in files)
+            raise MoodleError("file_not_found", f"Файл '{filename}' не найден в ответе. Есть: {names}")
+        remaining = [f for f in files if f is not target]
+        if not remaining:
+            raise MoodleError(
+                "last_file",
+                "Нельзя удалить единственный файл ответа: Moodle не сохранит пустой ответ.",
+            )
+        specs: list[dict[str, Any]] = []
+        for file_info in remaining:
+            current_bytes = _download_moodle_file(str(file_info.get("url") or ""))
+            specs.append(
+                {
+                    "filename": str(file_info.get("name") or "file.bin"),
+                    "content": current_bytes,
+                    "mimetype": file_info.get("mimetype"),
+                }
+            )
+        warnings = _save_submission_files(state["assignment_id"], specs)
+        new_state = _get_assignment_submission_state(cmid)
+        removed_name = str(target.get("name") or "")
+        if any(str(f.get("name") or "").lower() == removed_name.lower() for f in new_state["files"]):
+            raise MoodleError("remove_failed", f"Файл '{removed_name}' всё ещё присутствует в ответе.")
+        return _json_out(
+            {
+                "ok": True,
+                "action": "remove_submission_file",
+                "course": _course_brief(state["course"]),
+                "item": {
+                    "cmid": state["item"].get("cmid"),
+                    "name": state["item"].get("name"),
+                    "url": state["item"].get("url"),
+                },
+                "removed": {"filename": removed_name, "size": target.get("size")},
+                "warnings": warnings,
+                "submission": {
+                    "status": new_state.get("status"),
+                    "files": [
+                        {
+                            "name": f.get("name"),
+                            "size": f.get("size"),
+                            "modified_at": f.get("modified_at"),
+                            "url": f.get("url"),
+                        }
+                        for f in new_state.get("files") or []
+                    ],
+                },
             }
         )
     except Exception as exc:  # noqa: BLE001
