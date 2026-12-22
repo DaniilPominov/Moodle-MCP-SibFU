@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from mcp.server.mcpserver import MCPServer
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 SITE_URL = (os.environ.get("MOODLE_URL") or "https://e.sfu-kras.ru").rstrip("/")
 SERVICE = os.environ.get("MOODLE_SERVICE") or "moodle_mobile_app"
 USERNAME = (os.environ.get("SFU_USERNAME") or "").strip()
@@ -2528,7 +2528,8 @@ mcp = MCPServer(
         "Не анализируй HTML-страницы сайта вручную и не проси у пользователя пароль или токен. "
         "Инструменты чтения и скачивания не изменяют данные Moodle; "
         "add_submission_file, remove_submission_file, start_quiz_attempt, save_quiz_answers и finish_quiz_attempt изменяют данные Moodle и вызываются только по явной просьбе пользователя. "
-        "Для тестов сервер принудительно выдерживает паузы: не обходи их через shell/curl и не пытайся завершить попытку раньше earliest_finish_at."
+        "Для тестов сервер принудительно выдерживает паузы: не обходи их через shell/curl и не пытайся завершить попытку раньше earliest_finish_at. "
+        "Уведомления и личные сообщения читаются только на чтение через get_notifications, list_conversations, get_conversation_messages."
     ),
     log_level="WARNING",
 )
@@ -3793,6 +3794,241 @@ def get_grades(course: str = "") -> str:
                 "userid": uid,
                 "count": len(grade_items_out),
                 "items": grade_items_out,
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _error_json(exc)
+
+
+@mcp.tool()
+def get_notifications(limit: int = 20, unread_only: bool = False) -> str:
+    """Прочитать уведомления Moodle (только чтение, статус прочтения не меняется).
+
+    limit - сколько последних уведомлений вернуть (1-100, по умолчанию 20).
+    unread_only=True вернёт только непрочитанные.
+    Возвращает тему, отправителя, компонент, дату, текст, ссылку и счётчик непрочитанных.
+    """
+    try:
+        _require_env()
+        uid = _user_id()
+        limit = max(1, min(int(limit or 20), 100))
+        unread_count: Any = None
+        if _has_function("core_message_get_unread_notification_count"):
+            try:
+                raw_count = _call_api(
+                    "core_message_get_unread_notification_count",
+                    {"useridto": uid},
+                )
+                if isinstance(raw_count, int):
+                    unread_count = raw_count
+                elif isinstance(raw_count, dict):
+                    for key in ("count", "unreadcount", "value"):
+                        if raw_count.get(key) is not None:
+                            unread_count = raw_count.get(key)
+                            break
+            except MoodleError:
+                unread_count = None
+        data = _call_api(
+            "core_message_get_messages",
+            {
+                "useridto": uid,
+                "useridfrom": 0,
+                "type": "notifications",
+                "read": 0 if unread_only else 2,
+                "newestfirst": True,
+                "limitfrom": 0,
+                "limitnum": limit,
+            },
+        )
+        raw_messages = data.get("messages") if isinstance(data, dict) else []
+        notifications: list[dict[str, Any]] = []
+        for message in raw_messages or []:
+            if not isinstance(message, dict):
+                continue
+            text_value = _clean_text(
+                message.get("fullmessage")
+                or message.get("text")
+                or message.get("smallmessage")
+                or ""
+            )
+            notifications.append(
+                {
+                    "id": _to_int(message.get("id")),
+                    "subject": _clean_text(message.get("subject") or ""),
+                    "from": message.get("userfromfullname") or "",
+                    "component": message.get("component") or "",
+                    "eventtype": message.get("eventtype") or "",
+                    "created_at": _fmt_ts(message.get("timecreated")),
+                    "read": bool(message.get("timeread")),
+                    "read_at": _fmt_ts(message.get("timeread")),
+                    "message": _short(text_value, 2500),
+                    "context_url": message.get("contexturl") or None,
+                    "context_name": message.get("contexturlname") or None,
+                }
+            )
+        return _json_out(
+            {
+                "ok": True,
+                "userid": uid,
+                "unread_count": unread_count,
+                "unread_only": bool(unread_only),
+                "count": len(notifications),
+                "notifications": notifications,
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _error_json(exc)
+
+
+@mcp.tool()
+def list_conversations(limit: int = 20) -> str:
+    """Список личных и групповых диалогов Moodle (только чтение, не отмечает прочитанным).
+
+    limit - сколько диалогов вернуть (1-100, по умолчанию 20).
+    Возвращает id диалога, участников, последнее сообщение, флаги и счётчики непрочитанных.
+    Для чтения переписки используй get_conversation_messages(conversation_id=...).
+    """
+    try:
+        _require_env()
+        uid = _user_id()
+        limit = max(1, min(int(limit or 20), 100))
+        data = _call_api(
+            "core_message_get_conversations",
+            {"userid": uid, "limitfrom": 0, "limitnum": limit},
+        )
+        raw_conversations = data.get("conversations") if isinstance(data, dict) else []
+        unread_counts: Any = None
+        if _has_function("core_message_get_unread_conversation_counts"):
+            try:
+                unread_counts = _call_api(
+                    "core_message_get_unread_conversation_counts",
+                    {"userid": uid},
+                )
+            except MoodleError:
+                unread_counts = None
+        conversations: list[dict[str, Any]] = []
+        for conversation in raw_conversations or []:
+            if not isinstance(conversation, dict):
+                continue
+            members = [
+                {
+                    "id": _to_int(member.get("id")),
+                    "fullname": member.get("fullname") or "",
+                }
+                for member in conversation.get("members") or []
+                if isinstance(member, dict)
+            ]
+            member_names = {member["id"]: member["fullname"] for member in members}
+            messages = [m for m in conversation.get("messages") or [] if isinstance(m, dict)]
+            last_message = max(
+                messages,
+                key=lambda m: _to_int(m.get("timecreated")),
+                default=None,
+            )
+            title = str(conversation.get("name") or "").strip()
+            if not title:
+                other_names = [
+                    member["fullname"]
+                    for member in members
+                    if member["id"] != uid and member.get("fullname")
+                ]
+                title = ", ".join(other_names) if other_names else (
+                    "Избранное (заметки себе)" if _to_int(conversation.get("type")) == 3 else ""
+                )
+            entry: dict[str, Any] = {
+                "conversation_id": _to_int(conversation.get("id")),
+                "type": _to_int(conversation.get("type")),
+                "name": title,
+                "members": members,
+                "member_count": _to_int(conversation.get("membercount")) or len(members),
+                "is_favourite": bool(conversation.get("isfavourite")),
+                "is_muted": bool(conversation.get("ismuted")),
+                "is_read": conversation.get("isread"),
+                "unread_count": conversation.get("unreadcount"),
+            }
+            if last_message:
+                author_id = _to_int(last_message.get("useridfrom"))
+                entry["last_message"] = {
+                    "id": _to_int(last_message.get("id")),
+                    "author_id": author_id,
+                    "author": member_names.get(author_id, ""),
+                    "created_at": _fmt_ts(last_message.get("timecreated")),
+                    "text": _short(_clean_text(last_message.get("text") or ""), 500),
+                }
+            conversations.append(entry)
+        return _json_out(
+            {
+                "ok": True,
+                "userid": uid,
+                "unread_conversation_counts": unread_counts,
+                "count": len(conversations),
+                "conversations": conversations,
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _error_json(exc)
+
+
+@mcp.tool()
+def get_conversation_messages(
+    conversation_id: int,
+    limit: int = 50,
+    newest_first: bool = False,
+) -> str:
+    """Прочитать сообщения диалога Moodle по conversation_id (только чтение).
+
+    conversation_id берётся из list_conversations.
+    limit - сколько сообщений вернуть (1-100, по умолчанию 50).
+    newest_first=False - сначала старые, True - сначала новые.
+    Статус прочтения сообщений не меняется.
+    """
+    try:
+        _require_env()
+        uid = _user_id()
+        limit = max(1, min(int(limit or 50), 100))
+        data = _call_api(
+            "core_message_get_conversation_messages",
+            {
+                "currentuserid": uid,
+                "convid": int(conversation_id),
+                "limitfrom": 0,
+                "limitnum": limit,
+                "newest": bool(newest_first),
+            },
+        )
+        raw_members = data.get("members") if isinstance(data, dict) else []
+        members = [
+            {
+                "id": _to_int(member.get("id")),
+                "fullname": member.get("fullname") or "",
+            }
+            for member in raw_members or []
+            if isinstance(member, dict)
+        ]
+        member_names = {member["id"]: member["fullname"] for member in members}
+        raw_messages = data.get("messages") if isinstance(data, dict) else []
+        messages: list[dict[str, Any]] = []
+        for message in raw_messages or []:
+            if not isinstance(message, dict):
+                continue
+            author_id = _to_int(message.get("useridfrom"))
+            messages.append(
+                {
+                    "id": _to_int(message.get("id")),
+                    "author_id": author_id,
+                    "author": member_names.get(author_id, ""),
+                    "created_at": _fmt_ts(message.get("timecreated")),
+                    "text": _short(_clean_text(message.get("text") or ""), 4000),
+                }
+            )
+        return _json_out(
+            {
+                "ok": True,
+                "conversation_id": _to_int(data.get("id") if isinstance(data, dict) else 0) or int(conversation_id),
+                "members": members,
+                "count": len(messages),
+                "newest_first": bool(newest_first),
+                "messages": messages,
             }
         )
     except Exception as exc:  # noqa: BLE001
