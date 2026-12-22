@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
 import re
 import sys
@@ -17,7 +18,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from mcp.server.mcpserver import MCPServer
 
-VERSION = "1.2.0"
+VERSION = "1.5.0"
 SITE_URL = (os.environ.get("MOODLE_URL") or "https://e.sfu-kras.ru").rstrip("/")
 SERVICE = os.environ.get("MOODLE_SERVICE") or "moodle_mobile_app"
 USERNAME = (os.environ.get("SFU_USERNAME") or "").strip()
@@ -44,10 +45,11 @@ CACHE_FILE = _cache_dir() / "index.json"
 
 
 class MoodleError(Exception):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, extra: dict[str, Any] | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.extra = extra or {}
 
 
 class ResolveError(Exception):
@@ -74,7 +76,12 @@ def _json_out(data: Any) -> str:
 
 def _error_json(exc: Exception) -> str:
     if isinstance(exc, MoodleError):
-        return _json_out({"ok": False, "error": exc.code, "message": exc.message})
+        payload: dict[str, Any] = {"ok": False, "error": exc.code, "message": exc.message}
+        if exc.extra:
+            for key, value in exc.extra.items():
+                if key not in payload:
+                    payload[key] = value
+        return _json_out(payload)
     if isinstance(exc, ResolveError):
         return _json_out(
             {
@@ -327,6 +334,8 @@ _available_functions: set[str] | None = None
 _token_lock = threading.RLock()
 _meta_lock = threading.RLock()
 _cache_lock = threading.RLock()
+_quiz_lock = threading.RLock()
+_quiz_saved_answers: dict[int, dict[str, str]] = {}
 
 
 def _require_env() -> None:
@@ -1045,6 +1054,164 @@ def _download_moodle_file(url: str) -> bytes:
     raise MoodleError("download_failed", "Не удалось скачать файл после повторной авторизации.")
 
 
+def _upload_draft_file(
+    token: str,
+    itemid: int,
+    filename: str,
+    content: bytes,
+    mimetype: str = "application/octet-stream",
+) -> dict[str, Any]:
+    try:
+        resp = _client.post(
+            f"{SITE_URL}/webservice/upload.php",
+            data={"token": token, "itemid": str(itemid), "filepath": "/"},
+            files={"file_1": (filename, content, mimetype)},
+            timeout=120.0,
+        )
+    except httpx.HTTPError as exc:
+        raise MoodleError(
+            "network_error",
+            f"Ошибка загрузки файла в Moodle: {type(exc).__name__}",
+        ) from exc
+    if resp.status_code != 200:
+        raise MoodleError(
+            "upload_failed",
+            f"Не удалось загрузить {filename}: HTTP {resp.status_code}.",
+        )
+    try:
+        payload = resp.json()
+    except Exception as exc:
+        raise MoodleError(
+            "upload_failed",
+            f"upload.php вернул не JSON (HTTP {resp.status_code}).",
+        ) from exc
+    if not isinstance(payload, list) or not payload or not isinstance(payload[0], dict):
+        raise MoodleError("upload_failed", f"Неожиданный ответ upload.php для {filename}.")
+    record = payload[0]
+    if record.get("error"):
+        raise MoodleError("upload_failed", f"{filename}: {record.get('error')}")
+    if int(record.get("itemid") or 0) != int(itemid):
+        raise MoodleError("upload_failed", f"{filename}: Moodle вернул другой itemid черновика.")
+    return record
+
+
+def _delete_draft_files(draft_id: int, filenames: list[str]) -> None:
+    if not draft_id or not filenames:
+        return
+    try:
+        _call_api(
+            "core_files_delete_draft_files",
+            {
+                "draftitemid": draft_id,
+                "files": [{"filepath": "/", "filename": name} for name in filenames],
+            },
+        )
+    except MoodleError:
+        pass
+
+
+def _get_draft_itemid() -> int:
+    data = _call_api("core_files_get_unused_draft_itemid", {})
+    if not isinstance(data, dict) or not data.get("itemid"):
+        raise MoodleError("draft_error", "Не удалось получить черновик для загрузки файла.")
+    return int(data["itemid"])
+
+
+def _save_submission_files(assignment_id: int, files: list[dict[str, Any]]) -> list[Any]:
+    token = _get_token()
+    draft_id = _get_draft_itemid()
+    uploaded: list[str] = []
+    try:
+        for file_info in files:
+            filename = str(file_info["filename"])
+            mimetype = str(
+                file_info.get("mimetype")
+                or mimetypes.guess_type(filename)[0]
+                or "application/octet-stream"
+            )
+            record = _upload_draft_file(
+                token,
+                draft_id,
+                filename,
+                file_info["content"],
+                mimetype,
+            )
+            uploaded.append(str(record.get("filename") or filename))
+        result = _call_api(
+            "mod_assign_save_submission",
+            {
+                "assignmentid": assignment_id,
+                "plugindata": {"files_filemanager": draft_id},
+            },
+        )
+    except Exception:
+        _delete_draft_files(draft_id, uploaded)
+        raise
+    warnings: list[Any] = []
+    if isinstance(result, list):
+        warnings = result
+    elif isinstance(result, dict):
+        warnings = result.get("warnings") or []
+    if warnings:
+        _delete_draft_files(draft_id, uploaded)
+        messages: list[str] = []
+        for warning in warnings:
+            if isinstance(warning, dict):
+                messages.append(str(warning.get("message") or warning.get("warningcode") or warning))
+            else:
+                messages.append(str(warning))
+        raise MoodleError(
+            "save_failed",
+            "Moodle вернул предупреждения при сохранении ответа: " + "; ".join(messages),
+        )
+    return warnings
+
+
+def _get_assignment_submission_state(cmid: int) -> dict[str, Any]:
+    with _cache_lock:
+        cache = _ensure_cache()
+    course_obj, section, section_name, item = _locate_item(cache, _to_int(cmid), "", "")
+    if item.get("modname") != "assign":
+        raise MoodleError(
+            "not_an_assignment",
+            f"Элемент cmid={cmid} имеет тип '{item.get('modname')}', а не assign.",
+        )
+    assignment_id = _to_int(item.get("instance"))
+    if not assignment_id:
+        raise MoodleError("assignment_error", "Не удалось определить id задания.")
+    uid = _user_id()
+    status_data = _call_api(
+        "mod_assign_get_submission_status",
+        {"assignid": assignment_id, "userid": uid},
+    )
+    last = status_data.get("lastattempt") if isinstance(status_data, dict) else None
+    last = last if isinstance(last, dict) else {}
+    submission = last.get("submission") or last.get("teamsubmission") or {}
+    submission = submission if isinstance(submission, dict) else {}
+    files: list[dict[str, Any]] = []
+    for plugin in submission.get("plugins") or []:
+        if not isinstance(plugin, dict):
+            continue
+        for area in plugin.get("fileareas") or []:
+            if isinstance(area, dict):
+                for file_info in _parse_file_entries(area.get("files"), with_modified=True):
+                    if file_info.get("url"):
+                        files.append(file_info)
+    return {
+        "course": course_obj,
+        "section": {"number": section.get("section"), "name": section_name},
+        "item": item,
+        "assignment_id": assignment_id,
+        "userid": uid,
+        "submission_id": _to_int(submission.get("id")) or None,
+        "status": str(submission.get("status") or "new"),
+        "canedit": last.get("canedit"),
+        "locked": bool(last.get("locked")),
+        "graded": bool(last.get("graded")) if last.get("graded") is not None else False,
+        "files": files,
+    }
+
+
 def _find_record(data: Any, key: str, instance: int, cmid: int) -> dict[str, Any] | None:
     items: list[dict[str, Any]] = []
     if isinstance(data, dict):
@@ -1515,6 +1682,266 @@ def _collect_quiz_status(course: str = "", only_pending: bool = False) -> dict[s
         "count": len(rows),
         "quizzes": rows,
     }
+
+
+def _env_nonneg_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = int(str(raw).strip())
+        return max(0, value)
+    except ValueError:
+        return default
+
+
+def _quiz_pacing_config() -> dict[str, int]:
+    return {
+        "min_attempt": _env_nonneg_int("SFU_MOODLE_QUIZ_MIN_ATTEMPT_SECONDS", 180),
+        "per_question": _env_nonneg_int("SFU_MOODLE_QUIZ_SECONDS_PER_QUESTION", 45),
+        "jitter": _env_nonneg_int("SFU_MOODLE_QUIZ_JITTER_SECONDS", 60),
+        "cooldown": _env_nonneg_int("SFU_MOODLE_QUIZ_COOLDOWN_SECONDS", 600),
+        "max_per_day": _env_nonneg_int("SFU_MOODLE_QUIZ_MAX_ATTEMPTS_PER_DAY", 2),
+    }
+
+
+def _local_day_start_ts() -> int:
+    try:
+        now = datetime.now(tz=ZoneInfo(KRASNOYARSK_TZ))
+    except Exception:
+        now = datetime.now()
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return int(midnight.timestamp())
+
+
+def _quiz_min_attempt_seconds(attempt_id: int, questions_count: int, cfg: dict[str, int]) -> int:
+    base = max(int(cfg["min_attempt"]), max(0, questions_count) * int(cfg["per_question"]))
+    jitter = int(cfg["jitter"])
+    if jitter > 0 and attempt_id:
+        base += abs(int(attempt_id)) % (jitter + 1)
+    return base
+
+
+def _tag_attributes(tag: str) -> dict[str, str]:
+    attrs: dict[str, str] = {}
+    pattern = r"""([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"""
+    for match in re.finditer(pattern, tag):
+        key = match.group(1).lower()
+        value = match.group(2) if match.group(2) is not None else (match.group(3) or "")
+        attrs[key] = value
+    return attrs
+
+
+def _parse_question_fields(html: str) -> list[dict[str, Any]]:
+    labels: dict[str, str] = {}
+    for match in re.finditer(
+        r'<label[^>]*for="([^"]+)"[^>]*>(.*?)</label>',
+        html,
+        re.I | re.S,
+    ):
+        label_text = _clean_text(match.group(2))
+        if label_text:
+            labels[match.group(1)] = _short(label_text, 300)
+    fields: dict[str, dict[str, Any]] = {}
+    for match in re.finditer(r"<input[^>]*>", html, re.I):
+        attrs = _tag_attributes(match.group(0))
+        name = attrs.get("name")
+        if not name:
+            continue
+        if name.endswith("_:flagged") or name.endswith("_:sequencecheck"):
+            continue
+        input_type = (attrs.get("type") or "text").lower()
+        if input_type in ("hidden", "submit", "button", "reset", "file", "image"):
+            continue
+        if input_type in ("radio", "checkbox"):
+            field = fields.get(name)
+            if field is None:
+                field = {"name": name, "type": input_type, "options": []}
+                fields[name] = field
+            value = attrs.get("value", "")
+            if not any(option.get("value") == value for option in field["options"]):
+                option: dict[str, str] = {"value": value}
+                label = labels.get(attrs.get("id", ""))
+                if label:
+                    option["label"] = label
+                field["options"].append(option)
+        else:
+            field = {"name": name, "type": "text"}
+            if attrs.get("size"):
+                field["size"] = attrs["size"]
+            fields.setdefault(name, field)
+    for match in re.finditer(r"<textarea[^>]*>", html, re.I):
+        attrs = _tag_attributes(match.group(0))
+        name = attrs.get("name")
+        if name:
+            fields.setdefault(name, {"name": name, "type": "textarea"})
+    for match in re.finditer(
+        r'<select[^>]*name="([^"]+)"[^>]*>(.*?)</select>',
+        html,
+        re.I | re.S,
+    ):
+        name = match.group(1)
+        options: list[dict[str, str]] = []
+        for opt_match in re.finditer(
+            r'<option[^>]*value="([^"]*)"[^>]*>(.*?)</option>',
+            match.group(2),
+            re.I | re.S,
+        ):
+            options.append(
+                {
+                    "value": opt_match.group(1),
+                    "label": _short(_clean_text(opt_match.group(2)), 300),
+                }
+            )
+        fields.setdefault(name, {"name": name, "type": "select", "options": options})
+    return list(fields.values())
+
+
+def _fetch_quiz_attempt_pages(attemptid: int) -> dict[str, Any]:
+    page = 0
+    attempt: dict[str, Any] | None = None
+    raw_questions: list[dict[str, Any]] = []
+    hidden: dict[str, str] = {}
+    seen_questions: set[tuple[int, str]] = set()
+    for _ in range(50):
+        data = _call_api(
+            "mod_quiz_get_attempt_data",
+            {"attemptid": int(attemptid), "page": page},
+        )
+        if not isinstance(data, dict):
+            break
+        if isinstance(data.get("attempt"), dict):
+            attempt = data["attempt"]
+        for question in data.get("questions") or []:
+            if not isinstance(question, dict):
+                continue
+            key = (_to_int(question.get("slot")), str(question.get("page")))
+            if key not in seen_questions:
+                seen_questions.add(key)
+                raw_questions.append(question)
+            html = str(question.get("html") or "")
+            for input_match in re.finditer(r"<input[^>]*>", html, re.I):
+                attrs = _tag_attributes(input_match.group(0))
+                if (attrs.get("type") or "").lower() == "hidden" and attrs.get("name"):
+                    hidden[attrs["name"]] = attrs.get("value", "")
+        nextpage_raw = data.get("nextpage")
+        try:
+            nextpage = int(nextpage_raw)
+        except (TypeError, ValueError):
+            nextpage = -1
+        if nextpage < 0:
+            break
+        page = nextpage
+    return {
+        "attempt": attempt or {},
+        "questions": raw_questions,
+        "hidden_fields": [{"name": name, "value": value} for name, value in hidden.items()],
+    }
+
+
+def _quiz_question_count(raw_questions: list[dict[str, Any]]) -> int:
+    slots = {
+        _to_int(question.get("slot"))
+        for question in raw_questions
+        if str(question.get("type") or "") != "description"
+    }
+    return len(slots)
+
+
+def _quiz_questions_view(raw_questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for question in raw_questions:
+        html = str(question.get("html") or "")
+        question_type = str(question.get("type") or "")
+        entry: dict[str, Any] = {
+            "slot": _to_int(question.get("slot")),
+            "type": question_type,
+            "page": _to_int(question.get("page")),
+            "maxmark": question.get("maxmark"),
+            "number": question.get("number"),
+        }
+        if question_type == "description":
+            entry["text"] = _short(_clean_text(html), 1500)
+        else:
+            entry["text"] = _short(_clean_text(html), 6000)
+            entry["fields"] = _parse_question_fields(html)
+        result.append(entry)
+    return result
+
+
+def _attempt_info_payload(
+    attemptid: int,
+    attempt: dict[str, Any],
+    raw_questions: list[dict[str, Any]],
+    cfg: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    cfg = cfg or _quiz_pacing_config()
+    timestart = _to_int(attempt.get("timestart"))
+    now = int(time.time())
+    elapsed = max(0, now - timestart) if timestart else 0
+    questions_count = _quiz_question_count(raw_questions)
+    min_seconds = _quiz_min_attempt_seconds(int(attemptid), questions_count, cfg)
+    remaining = max(0, min_seconds - elapsed)
+    state = str(attempt.get("state") or "")
+    return {
+        "attempt_id": int(attemptid),
+        "quiz_id": _to_int(attempt.get("quiz")),
+        "attempt_number": _to_int(attempt.get("attempt")),
+        "state": state,
+        "started_at": _fmt_ts(timestart),
+        "elapsed_seconds": elapsed,
+        "questions_count": questions_count,
+        "min_attempt_seconds": min_seconds,
+        "remaining_seconds_before_finish": remaining,
+        "earliest_finish_at": _fmt_ts(now + remaining) if remaining else _fmt_ts(now),
+        "can_finish_now": remaining == 0 and state in ("inprogress", "overdue"),
+    }
+
+
+def _normalize_quiz_answers(answers: Any, raw_questions: list[dict[str, Any]]) -> list[dict[str, str]]:
+    allowed: set[str] = set()
+    for question in raw_questions:
+        for field in _parse_question_fields(str(question.get("html") or "")):
+            allowed.add(str(field["name"]))
+    if answers is None:
+        answers = {}
+    if isinstance(answers, str):
+        try:
+            answers = json.loads(answers)
+        except Exception as exc:
+            raise MoodleError(
+                "invalid_argument",
+                "answers должен быть JSON-объектом вида {\"имя_поля\": \"значение\"}.",
+            ) from exc
+    if isinstance(answers, list):
+        converted: dict[str, Any] = {}
+        for item in answers:
+            if not isinstance(item, dict) or item.get("name") is None:
+                raise MoodleError("invalid_argument", "Элемент answers должен содержать name и value.")
+            converted[str(item["name"])] = item.get("value", "")
+        answers = converted
+    if not isinstance(answers, dict):
+        raise MoodleError("invalid_argument", "answers должен быть объектом {имя_поля: значение}.")
+    result: list[dict[str, str]] = []
+    for name, value in answers.items():
+        name = str(name)
+        if name not in allowed:
+            raise MoodleError(
+                "invalid_answer_field",
+                f"Поле '{name}' не найдено в этой попытке. Доступные поля: {', '.join(sorted(allowed))}",
+            )
+        if isinstance(value, bool):
+            text_value = "1" if value else "0"
+        elif value is None:
+            text_value = ""
+        else:
+            text_value = str(value)
+        result.append({"name": name, "value": text_value})
+    return result
+
+
+def _pacing_error(code: str, message: str, extra: dict[str, Any]) -> MoodleError:
+    return MoodleError(code, message, extra)
 
 
 def _collect_recent_updates(days: int = 7, course: str = "", limit: int = 50) -> dict[str, Any]:
@@ -2099,7 +2526,10 @@ mcp = MCPServer(
         "для тестов get_quiz_status, для изменений get_recent_updates. "
         "Чтобы найти и открыть курс/элемент: search_index -> get_course -> get_item. "
         "Не анализируй HTML-страницы сайта вручную и не проси у пользователя пароль или токен. "
-        "Инструменты не изменяют данные Moodle; скачивание файлов только сохраняет их на диск."
+        "Инструменты чтения и скачивания не изменяют данные Moodle; "
+        "add_submission_file, remove_submission_file, start_quiz_attempt, save_quiz_answers и finish_quiz_attempt изменяют данные Moodle и вызываются только по явной просьбе пользователя. "
+        "Для тестов сервер принудительно выдерживает паузы: не обходи их через shell/curl и не пытайся завершить попытку раньше earliest_finish_at. "
+        "Уведомления и личные сообщения читаются только на чтение через get_notifications, list_conversations, get_conversation_messages."
     ),
     log_level="WARNING",
 )
@@ -2589,6 +3019,166 @@ def download_file(
 
 
 @mcp.tool()
+def add_submission_file(cmid: int, file_path: str) -> str:
+    """ДОБАВИТЬ файл к ответу на задание (осторожно: изменяет данные в Moodle!).
+
+    Вызывать только по явной просьбе пользователя. Инструмент сам скачивает текущие
+    файлы ответа из Moodle, кладёт их вместе с новым файлом в черновик и сохраняет
+    ответ, поэтому существующие файлы не теряются.
+    cmid - id элемента задания (из get_course/get_item).
+    file_path - абсолютный путь к локальному файлу для загрузки.
+    Если у задания включены черновики, ответ сохранится как черновик; иначе станет submitted.
+    """
+    try:
+        _require_env()
+        path = Path(file_path).expanduser()
+        if not path.is_absolute():
+            raise MoodleError("invalid_argument", "Укажите абсолютный путь к файлу.")
+        if not path.is_file():
+            raise MoodleError("file_not_found", f"Файл не найден: {path}")
+        content = path.read_bytes()
+        if len(content) > 100 * 1024 * 1024:
+            raise MoodleError("file_too_large", "Файл больше 100 МБ, загрузка отклонена.")
+        filename = _safe_filename(path.name)
+        state = _get_assignment_submission_state(cmid)
+        if state.get("locked"):
+            raise MoodleError("submission_locked", "Ответ заблокирован, изменение файлов невозможно.")
+        if state.get("canedit") is False:
+            raise MoodleError("cannot_edit", "Moodle не разрешает редактировать этот ответ.")
+        existing_names = {str(f.get("name") or "").lower() for f in state["files"]}
+        if filename.lower() in existing_names:
+            raise MoodleError(
+                "file_exists",
+                f"Файл '{filename}' уже есть в ответе. Удалите его или используйте файл с другим именем.",
+            )
+        specs: list[dict[str, Any]] = []
+        for file_info in state["files"]:
+            current_bytes = _download_moodle_file(str(file_info.get("url") or ""))
+            specs.append(
+                {
+                    "filename": str(file_info.get("name") or "file.bin"),
+                    "content": current_bytes,
+                    "mimetype": file_info.get("mimetype"),
+                }
+            )
+        specs.append({"filename": filename, "content": content})
+        warnings = _save_submission_files(state["assignment_id"], specs)
+        new_state = _get_assignment_submission_state(cmid)
+        if not any(str(f.get("name") or "") == filename for f in new_state["files"]):
+            raise MoodleError("save_failed", f"Файл '{filename}' не появился в ответе после сохранения.")
+        return _json_out(
+            {
+                "ok": True,
+                "action": "add_submission_file",
+                "course": _course_brief(state["course"]),
+                "item": {
+                    "cmid": state["item"].get("cmid"),
+                    "name": state["item"].get("name"),
+                    "url": state["item"].get("url"),
+                },
+                "added": {"filename": filename, "size": len(content)},
+                "warnings": warnings,
+                "submission": {
+                    "status": new_state.get("status"),
+                    "files": [
+                        {
+                            "name": f.get("name"),
+                            "size": f.get("size"),
+                            "modified_at": f.get("modified_at"),
+                            "url": f.get("url"),
+                        }
+                        for f in new_state.get("files") or []
+                    ],
+                },
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _error_json(exc)
+
+
+@mcp.tool()
+def remove_submission_file(cmid: int, filename: str) -> str:
+    """УДАЛИТЬ файл из ответа на задание (осторожно: изменяет данные в Moodle!).
+
+    Вызывать только по явной просьбе пользователя. Инструмент скачивает остальные
+    файлы ответа, загружает их в черновик без указанного файла и сохраняет ответ.
+    cmid - id элемента задания. filename - имя файла в ответе (как в get_item).
+    """
+    try:
+        _require_env()
+        state = _get_assignment_submission_state(cmid)
+        if state.get("locked"):
+            raise MoodleError("submission_locked", "Ответ заблокирован, изменение файлов невозможно.")
+        if state.get("canedit") is False:
+            raise MoodleError("cannot_edit", "Moodle не разрешает редактировать этот ответ.")
+        files = list(state.get("files") or [])
+        if not files:
+            raise MoodleError("no_files", "В ответе нет файлов.")
+        target = None
+        for file_info in files:
+            if str(file_info.get("name") or "") == filename:
+                target = file_info
+                break
+        if target is None:
+            for file_info in files:
+                if str(file_info.get("name") or "").lower() == filename.lower():
+                    target = file_info
+                    break
+        if target is None:
+            names = ", ".join(str(f.get("name")) for f in files)
+            raise MoodleError("file_not_found", f"Файл '{filename}' не найден в ответе. Есть: {names}")
+        remaining = [f for f in files if f is not target]
+        if not remaining:
+            raise MoodleError(
+                "last_file",
+                "Нельзя удалить единственный файл ответа: Moodle не сохранит пустой ответ.",
+            )
+        specs: list[dict[str, Any]] = []
+        for file_info in remaining:
+            current_bytes = _download_moodle_file(str(file_info.get("url") or ""))
+            specs.append(
+                {
+                    "filename": str(file_info.get("name") or "file.bin"),
+                    "content": current_bytes,
+                    "mimetype": file_info.get("mimetype"),
+                }
+            )
+        warnings = _save_submission_files(state["assignment_id"], specs)
+        new_state = _get_assignment_submission_state(cmid)
+        removed_name = str(target.get("name") or "")
+        if any(str(f.get("name") or "").lower() == removed_name.lower() for f in new_state["files"]):
+            raise MoodleError("remove_failed", f"Файл '{removed_name}' всё ещё присутствует в ответе.")
+        return _json_out(
+            {
+                "ok": True,
+                "action": "remove_submission_file",
+                "course": _course_brief(state["course"]),
+                "item": {
+                    "cmid": state["item"].get("cmid"),
+                    "name": state["item"].get("name"),
+                    "url": state["item"].get("url"),
+                },
+                "removed": {"filename": removed_name, "size": target.get("size")},
+                "warnings": warnings,
+                "submission": {
+                    "status": new_state.get("status"),
+                    "files": [
+                        {
+                            "name": f.get("name"),
+                            "size": f.get("size"),
+                            "modified_at": f.get("modified_at"),
+                            "url": f.get("url"),
+                        }
+                        for f in new_state.get("files") or []
+                    ],
+                },
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _error_json(exc)
+
+
+@mcp.tool()
 def get_pending_assignments(
     ahead_days: int = 14,
     course: str = "",
@@ -2618,6 +3208,313 @@ def get_quiz_status(course: str = "", only_pending: bool = False) -> str:
     """
     try:
         return _json_out(_collect_quiz_status(course, only_pending))
+    except Exception as exc:  # noqa: BLE001
+        return _error_json(exc)
+
+
+@mcp.tool()
+def start_quiz_attempt(cmid: int) -> str:
+    """Начать новую попытку теста (изменяет данные Moodle; только по явной просьбе пользователя).
+
+    Встроенные паузы против моментального прохождения:
+    - минимальная длительность попытки зависит от числа вопросов (по умолчанию 45 с на вопрос,
+      но не менее 180 с, плюс детерминированный разброс до 60 с);
+    - пауза между попытками одного теста (по умолчанию 600 с);
+    - лимит попыток в день (по умолчанию 2).
+    Параметры настраиваются переменными SFU_MOODLE_QUIZ_* (см. README).
+    cmid - id элемента теста из get_course/get_item.
+    """
+    try:
+        _require_env()
+        with _cache_lock:
+            cache = _ensure_cache()
+        course_obj, _section, section_name, item = _locate_item(cache, _to_int(cmid), "", "")
+        if item.get("modname") != "quiz":
+            raise MoodleError(
+                "not_a_quiz",
+                f"Элемент cmid={cmid} имеет тип '{item.get('modname')}', а не quiz.",
+            )
+        quiz_id = _to_int(item.get("instance"))
+        if not quiz_id:
+            raise MoodleError("quiz_error", "Не удалось определить quiz id.")
+        uid = _user_id()
+        cfg = _quiz_pacing_config()
+        attempts_data = _call_api(
+            "mod_quiz_get_user_attempts",
+            {"quizid": quiz_id, "userid": uid, "status": "all"},
+        )
+        raw_attempts = attempts_data.get("attempts") if isinstance(attempts_data, dict) else []
+        raw_attempts = [a for a in (raw_attempts or []) if isinstance(a, dict)]
+        quiz_info = {
+            "cmid": item.get("cmid"),
+            "quiz_id": quiz_id,
+            "name": item.get("name"),
+            "url": item.get("url"),
+            "course": _course_brief(course_obj),
+            "section": section_name,
+        }
+        active = next(
+            (a for a in raw_attempts if str(a.get("state") or "") in ("inprogress", "overdue")),
+            None,
+        )
+        if active:
+            attempt_id = _to_int(active.get("id"))
+            payload = _fetch_quiz_attempt_pages(attempt_id)
+            info = _attempt_info_payload(
+                attempt_id,
+                payload.get("attempt") or active,
+                payload.get("questions") or [],
+                cfg,
+            )
+            return _json_out(
+                {
+                    "ok": True,
+                    "existing_attempt": True,
+                    "note": "Незавершённая попытка уже есть. Продолжайте её, новая не создавалась.",
+                    "quiz": quiz_info,
+                    **info,
+                    "hint": "Вопросы: get_quiz_attempt(attemptid).",
+                }
+            )
+        now = int(time.time())
+        day_start = _local_day_start_ts()
+        started_today = [a for a in raw_attempts if _to_int(a.get("timestart")) >= day_start]
+        if cfg["max_per_day"] > 0 and len(started_today) >= cfg["max_per_day"]:
+            wait_seconds = max(0, day_start + 86400 - now)
+            raise _pacing_error(
+                "quiz_daily_limit",
+                f"Достигнут дневной лимит попыток для этого теста ({cfg['max_per_day']}). "
+                f"Следующая попытка возможна примерно через {wait_seconds} с (после полуночи по Красноярску).",
+                {
+                    "attempts_today": len(started_today),
+                    "max_attempts_per_day": cfg["max_per_day"],
+                    "wait_seconds": wait_seconds,
+                },
+            )
+        last_finish = max(
+            [_to_int(a.get("timefinish")) for a in raw_attempts if _to_int(a.get("timefinish")) > 0]
+            or [0]
+        )
+        if cfg["cooldown"] > 0 and last_finish:
+            remaining = cfg["cooldown"] - (now - last_finish)
+            if remaining > 0:
+                raise _pacing_error(
+                    "quiz_cooldown",
+                    f"Слишком рано начинать новую попытку: пауза между попытками {cfg['cooldown']} с. "
+                    f"Подождите ещё {remaining} с (примерно {(remaining + 59) // 60} мин).",
+                    {
+                        "wait_seconds": remaining,
+                        "cooldown_seconds": cfg["cooldown"],
+                        "last_finished_at": _fmt_ts(last_finish),
+                        "retry_after": _fmt_ts(now + remaining),
+                    },
+                )
+        result = _call_api("mod_quiz_start_attempt", {"quizid": quiz_id, "forcenew": False})
+        attempt = result.get("attempt") if isinstance(result, dict) else {}
+        if not isinstance(attempt, dict) or not attempt.get("id"):
+            raise MoodleError("attempt_error", "Moodle не вернул id попытки.")
+        attempt_id = _to_int(attempt.get("id"))
+        payload = _fetch_quiz_attempt_pages(attempt_id)
+        info = _attempt_info_payload(
+            attempt_id,
+            payload.get("attempt") or attempt,
+            payload.get("questions") or [],
+            cfg,
+        )
+        return _json_out(
+            {
+                "ok": True,
+                "existing_attempt": False,
+                "quiz": quiz_info,
+                "warnings": result.get("warnings") if isinstance(result, dict) else [],
+                **info,
+                "hint": (
+                    "Прочитай вопросы через get_quiz_attempt(attemptid) и отвечай вдумчиво. "
+                    "Завершить попытку можно только после earliest_finish_at."
+                ),
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _error_json(exc)
+
+
+@mcp.tool()
+def get_quiz_attempt(attemptid: int) -> str:
+    """Получить вопросы активной попытки теста и имена полей для ответов (данные не меняет).
+
+    Возвращает текст вопросов, поля (name, type, options), оставшееся время до допустимого
+    завершения и уже сохранённые через MCP ответы.
+    """
+    try:
+        _require_env()
+        attempt_id = int(attemptid)
+        payload = _fetch_quiz_attempt_pages(attempt_id)
+        attempt = payload.get("attempt") or {}
+        state = str(attempt.get("state") or "")
+        if state not in ("inprogress", "overdue"):
+            raise MoodleError(
+                "attempt_not_active",
+                f"Попытка {attempt_id} не активна (state={state or 'unknown'}).",
+            )
+        info = _attempt_info_payload(
+            attempt_id,
+            attempt,
+            payload.get("questions") or [],
+            _quiz_pacing_config(),
+        )
+        with _quiz_lock:
+            saved = dict(_quiz_saved_answers.get(attempt_id, {}))
+        return _json_out(
+            {
+                "ok": True,
+                **info,
+                "saved_answers": saved,
+                "questions": _quiz_questions_view(payload.get("questions") or []),
+                "hint": (
+                    "Передай ответы в save_quiz_answers(attemptid, answers) или в finish_quiz_attempt(attemptid, answers). "
+                    "Имена полей бери из fields[].name, значения вариантов - из options[].value."
+                ),
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _error_json(exc)
+
+
+@mcp.tool()
+def save_quiz_answers(attemptid: int, answers: dict[str, Any]) -> str:
+    """Сохранить ответы в активной попытке теста без завершения (изменяет данные Moodle).
+
+    answers - объект {"имя_поля": "значение"} по полям из get_quiz_attempt.
+    Завершить попытку можно только после минимальной длительности и с учётом паузы между попытками.
+    """
+    try:
+        _require_env()
+        attempt_id = int(attemptid)
+        payload = _fetch_quiz_attempt_pages(attempt_id)
+        attempt = payload.get("attempt") or {}
+        state = str(attempt.get("state") or "")
+        if state not in ("inprogress", "overdue"):
+            raise MoodleError(
+                "attempt_not_active",
+                f"Попытка {attempt_id} не активна (state={state or 'unknown'}).",
+            )
+        pairs = _normalize_quiz_answers(answers, payload.get("questions") or [])
+        data = list(payload.get("hidden_fields") or []) + pairs
+        result = _call_api(
+            "mod_quiz_save_attempt",
+            {"attemptid": attempt_id, "data": data},
+        )
+        with _quiz_lock:
+            storage = _quiz_saved_answers.setdefault(attempt_id, {})
+            for pair in pairs:
+                storage[pair["name"]] = pair["value"]
+        info = _attempt_info_payload(
+            attempt_id,
+            attempt,
+            payload.get("questions") or [],
+            _quiz_pacing_config(),
+        )
+        return _json_out(
+            {
+                "ok": True,
+                "status": result.get("status") if isinstance(result, dict) else result,
+                "warnings": result.get("warnings") if isinstance(result, dict) else [],
+                "saved_answers": {pair["name"]: pair["value"] for pair in pairs},
+                **info,
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _error_json(exc)
+
+
+@mcp.tool()
+def finish_quiz_attempt(attemptid: int, answers: dict[str, Any] | None = None) -> str:
+    """Завершить попытку теста и получить результат (изменяет данные Moodle).
+
+    answers - необязательные финальные ответы {"имя_поля": "значение"}; сохранённые ранее
+    через save_quiz_answers ответы подставляются автоматически.
+    Сервер не даст завершить попытку слишком быстро: если не прошла минимальная длительность,
+    вернётся ошибка too_fast с wait_seconds и earliest_finish_at. В этом случае подождите
+    указанное время и повторите; ответы лучше сохранить через save_quiz_answers.
+    """
+    try:
+        _require_env()
+        attempt_id = int(attemptid)
+        payload = _fetch_quiz_attempt_pages(attempt_id)
+        attempt = payload.get("attempt") or {}
+        state = str(attempt.get("state") or "")
+        if state not in ("inprogress", "overdue"):
+            raise MoodleError(
+                "attempt_not_active",
+                f"Попытка {attempt_id} не активна (state={state or 'unknown'}).",
+            )
+        cfg = _quiz_pacing_config()
+        info = _attempt_info_payload(
+            attempt_id,
+            attempt,
+            payload.get("questions") or [],
+            cfg,
+        )
+        if info["remaining_seconds_before_finish"] > 0:
+            raise _pacing_error(
+                "too_fast",
+                f"Слишком рано завершать тест: прошло {info['elapsed_seconds']} с из минимум "
+                f"{info['min_attempt_seconds']} с. Подождите ещё {info['remaining_seconds_before_finish']} с "
+                f"(до {info['earliest_finish_at']}).",
+                {
+                    "wait_seconds": info["remaining_seconds_before_finish"],
+                    "elapsed_seconds": info["elapsed_seconds"],
+                    "min_attempt_seconds": info["min_attempt_seconds"],
+                    "earliest_finish_at": info["earliest_finish_at"],
+                    "hint": "Сохраните ответы через save_quiz_answers и повторите завершение позже.",
+                },
+            )
+        provided = _normalize_quiz_answers(answers, payload.get("questions") or []) if answers is not None else []
+        with _quiz_lock:
+            saved = dict(_quiz_saved_answers.get(attempt_id, {}))
+        merged: dict[str, Any] = dict(saved)
+        for pair in provided:
+            merged[pair["name"]] = pair["value"]
+        merged_pairs = _normalize_quiz_answers(merged, payload.get("questions") or []) if merged else []
+        data = list(payload.get("hidden_fields") or []) + merged_pairs
+        result = _call_api(
+            "mod_quiz_process_attempt",
+            {
+                "attemptid": attempt_id,
+                "data": data,
+                "finishattempt": True,
+                "timeup": False,
+            },
+        )
+        with _quiz_lock:
+            _quiz_saved_answers.pop(attempt_id, None)
+        response: dict[str, Any] = {
+            "ok": True,
+            "attempt_id": attempt_id,
+            "state": result.get("state") if isinstance(result, dict) else None,
+            "warnings": result.get("warnings") if isinstance(result, dict) else [],
+            "elapsed_seconds": info["elapsed_seconds"],
+            "questions_count": info["questions_count"],
+            "min_attempt_seconds": info["min_attempt_seconds"],
+        }
+        try:
+            review = _call_api("mod_quiz_get_attempt_review", {"attemptid": attempt_id})
+            if isinstance(review, dict):
+                response["grade"] = review.get("grade")
+                response["review"] = [
+                    {
+                        "slot": q.get("slot"),
+                        "type": q.get("type"),
+                        "status": q.get("status"),
+                        "mark": _grade_str(q.get("mark")),
+                        "maxmark": _grade_str(q.get("maxmark")),
+                    }
+                    for q in review.get("questions") or []
+                    if isinstance(q, dict)
+                ]
+        except MoodleError as exc:
+            response["review_note"] = f"Разбор сразу недоступен: {exc.code}"
+        return _json_out(response)
     except Exception as exc:  # noqa: BLE001
         return _error_json(exc)
 
@@ -2897,6 +3794,241 @@ def get_grades(course: str = "") -> str:
                 "userid": uid,
                 "count": len(grade_items_out),
                 "items": grade_items_out,
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _error_json(exc)
+
+
+@mcp.tool()
+def get_notifications(limit: int = 20, unread_only: bool = False) -> str:
+    """Прочитать уведомления Moodle (только чтение, статус прочтения не меняется).
+
+    limit - сколько последних уведомлений вернуть (1-100, по умолчанию 20).
+    unread_only=True вернёт только непрочитанные.
+    Возвращает тему, отправителя, компонент, дату, текст, ссылку и счётчик непрочитанных.
+    """
+    try:
+        _require_env()
+        uid = _user_id()
+        limit = max(1, min(int(limit or 20), 100))
+        unread_count: Any = None
+        if _has_function("core_message_get_unread_notification_count"):
+            try:
+                raw_count = _call_api(
+                    "core_message_get_unread_notification_count",
+                    {"useridto": uid},
+                )
+                if isinstance(raw_count, int):
+                    unread_count = raw_count
+                elif isinstance(raw_count, dict):
+                    for key in ("count", "unreadcount", "value"):
+                        if raw_count.get(key) is not None:
+                            unread_count = raw_count.get(key)
+                            break
+            except MoodleError:
+                unread_count = None
+        data = _call_api(
+            "core_message_get_messages",
+            {
+                "useridto": uid,
+                "useridfrom": 0,
+                "type": "notifications",
+                "read": 0 if unread_only else 2,
+                "newestfirst": True,
+                "limitfrom": 0,
+                "limitnum": limit,
+            },
+        )
+        raw_messages = data.get("messages") if isinstance(data, dict) else []
+        notifications: list[dict[str, Any]] = []
+        for message in raw_messages or []:
+            if not isinstance(message, dict):
+                continue
+            text_value = _clean_text(
+                message.get("fullmessage")
+                or message.get("text")
+                or message.get("smallmessage")
+                or ""
+            )
+            notifications.append(
+                {
+                    "id": _to_int(message.get("id")),
+                    "subject": _clean_text(message.get("subject") or ""),
+                    "from": message.get("userfromfullname") or "",
+                    "component": message.get("component") or "",
+                    "eventtype": message.get("eventtype") or "",
+                    "created_at": _fmt_ts(message.get("timecreated")),
+                    "read": bool(message.get("timeread")),
+                    "read_at": _fmt_ts(message.get("timeread")),
+                    "message": _short(text_value, 2500),
+                    "context_url": message.get("contexturl") or None,
+                    "context_name": message.get("contexturlname") or None,
+                }
+            )
+        return _json_out(
+            {
+                "ok": True,
+                "userid": uid,
+                "unread_count": unread_count,
+                "unread_only": bool(unread_only),
+                "count": len(notifications),
+                "notifications": notifications,
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _error_json(exc)
+
+
+@mcp.tool()
+def list_conversations(limit: int = 20) -> str:
+    """Список личных и групповых диалогов Moodle (только чтение, не отмечает прочитанным).
+
+    limit - сколько диалогов вернуть (1-100, по умолчанию 20).
+    Возвращает id диалога, участников, последнее сообщение, флаги и счётчики непрочитанных.
+    Для чтения переписки используй get_conversation_messages(conversation_id=...).
+    """
+    try:
+        _require_env()
+        uid = _user_id()
+        limit = max(1, min(int(limit or 20), 100))
+        data = _call_api(
+            "core_message_get_conversations",
+            {"userid": uid, "limitfrom": 0, "limitnum": limit},
+        )
+        raw_conversations = data.get("conversations") if isinstance(data, dict) else []
+        unread_counts: Any = None
+        if _has_function("core_message_get_unread_conversation_counts"):
+            try:
+                unread_counts = _call_api(
+                    "core_message_get_unread_conversation_counts",
+                    {"userid": uid},
+                )
+            except MoodleError:
+                unread_counts = None
+        conversations: list[dict[str, Any]] = []
+        for conversation in raw_conversations or []:
+            if not isinstance(conversation, dict):
+                continue
+            members = [
+                {
+                    "id": _to_int(member.get("id")),
+                    "fullname": member.get("fullname") or "",
+                }
+                for member in conversation.get("members") or []
+                if isinstance(member, dict)
+            ]
+            member_names = {member["id"]: member["fullname"] for member in members}
+            messages = [m for m in conversation.get("messages") or [] if isinstance(m, dict)]
+            last_message = max(
+                messages,
+                key=lambda m: _to_int(m.get("timecreated")),
+                default=None,
+            )
+            title = str(conversation.get("name") or "").strip()
+            if not title:
+                other_names = [
+                    member["fullname"]
+                    for member in members
+                    if member["id"] != uid and member.get("fullname")
+                ]
+                title = ", ".join(other_names) if other_names else (
+                    "Избранное (заметки себе)" if _to_int(conversation.get("type")) == 3 else ""
+                )
+            entry: dict[str, Any] = {
+                "conversation_id": _to_int(conversation.get("id")),
+                "type": _to_int(conversation.get("type")),
+                "name": title,
+                "members": members,
+                "member_count": _to_int(conversation.get("membercount")) or len(members),
+                "is_favourite": bool(conversation.get("isfavourite")),
+                "is_muted": bool(conversation.get("ismuted")),
+                "is_read": conversation.get("isread"),
+                "unread_count": conversation.get("unreadcount"),
+            }
+            if last_message:
+                author_id = _to_int(last_message.get("useridfrom"))
+                entry["last_message"] = {
+                    "id": _to_int(last_message.get("id")),
+                    "author_id": author_id,
+                    "author": member_names.get(author_id, ""),
+                    "created_at": _fmt_ts(last_message.get("timecreated")),
+                    "text": _short(_clean_text(last_message.get("text") or ""), 500),
+                }
+            conversations.append(entry)
+        return _json_out(
+            {
+                "ok": True,
+                "userid": uid,
+                "unread_conversation_counts": unread_counts,
+                "count": len(conversations),
+                "conversations": conversations,
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _error_json(exc)
+
+
+@mcp.tool()
+def get_conversation_messages(
+    conversation_id: int,
+    limit: int = 50,
+    newest_first: bool = False,
+) -> str:
+    """Прочитать сообщения диалога Moodle по conversation_id (только чтение).
+
+    conversation_id берётся из list_conversations.
+    limit - сколько сообщений вернуть (1-100, по умолчанию 50).
+    newest_first=False - сначала старые, True - сначала новые.
+    Статус прочтения сообщений не меняется.
+    """
+    try:
+        _require_env()
+        uid = _user_id()
+        limit = max(1, min(int(limit or 50), 100))
+        data = _call_api(
+            "core_message_get_conversation_messages",
+            {
+                "currentuserid": uid,
+                "convid": int(conversation_id),
+                "limitfrom": 0,
+                "limitnum": limit,
+                "newest": bool(newest_first),
+            },
+        )
+        raw_members = data.get("members") if isinstance(data, dict) else []
+        members = [
+            {
+                "id": _to_int(member.get("id")),
+                "fullname": member.get("fullname") or "",
+            }
+            for member in raw_members or []
+            if isinstance(member, dict)
+        ]
+        member_names = {member["id"]: member["fullname"] for member in members}
+        raw_messages = data.get("messages") if isinstance(data, dict) else []
+        messages: list[dict[str, Any]] = []
+        for message in raw_messages or []:
+            if not isinstance(message, dict):
+                continue
+            author_id = _to_int(message.get("useridfrom"))
+            messages.append(
+                {
+                    "id": _to_int(message.get("id")),
+                    "author_id": author_id,
+                    "author": member_names.get(author_id, ""),
+                    "created_at": _fmt_ts(message.get("timecreated")),
+                    "text": _short(_clean_text(message.get("text") or ""), 4000),
+                }
+            )
+        return _json_out(
+            {
+                "ok": True,
+                "conversation_id": _to_int(data.get("id") if isinstance(data, dict) else 0) or int(conversation_id),
+                "members": members,
+                "count": len(messages),
+                "newest_first": bool(newest_first),
+                "messages": messages,
             }
         )
     except Exception as exc:  # noqa: BLE001
